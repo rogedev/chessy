@@ -5,7 +5,7 @@ use egui::{
     Vec2,
 };
 use resvg::{tiny_skia, usvg};
-use shakmaty::{Board, Color as PieceColor, File, Piece, Position, Rank, Role, Square};
+use shakmaty::{Board, Chess, Color as PieceColor, File, Piece, Position, Rank, Role, Square};
 
 use super::animation::MoveAnimator;
 use super::arrows::{self, Annotations};
@@ -169,6 +169,22 @@ pub struct BoardInteraction {
     pub pending_promotion: Option<(Square, Square)>,
     pub animator: MoveAnimator,
     pub annotations: Annotations,
+    /// The position the fields above refer to.
+    shown: Option<Chess>,
+}
+
+impl BoardInteraction {
+    /// Drops a selection, drag or promotion begun in another position.
+    pub fn sync(&mut self, position: &Chess) {
+        if self.shown.as_ref() == Some(position) {
+            return;
+        }
+        self.selected = None;
+        self.drag_from = None;
+        self.drag_pos = None;
+        self.pending_promotion = None;
+        self.shown = Some(position.clone());
+    }
 }
 
 pub struct BoardWidget<'a> {
@@ -671,6 +687,28 @@ fn draw_labels(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sync_drops_input_begun_in_another_position() {
+        let mut game = Game::new();
+        let mut input = BoardInteraction::default();
+        input.sync(game.current_position());
+        input.selected = Some(Square::E2);
+        input.drag_from = Some(Square::E2);
+        input.drag_pos = Some(Pos2::ZERO);
+        input.pending_promotion = Some((Square::A7, Square::A8));
+
+        input.sync(game.current_position());
+        assert_eq!(input.selected, Some(Square::E2));
+        assert_eq!(input.drag_from, Some(Square::E2));
+
+        try_make_move(&mut game, Square::D2, Square::D4).expect("legal move");
+        input.sync(game.current_position());
+        assert_eq!(input.selected, None);
+        assert_eq!(input.drag_from, None);
+        assert_eq!(input.drag_pos, None);
+        assert_eq!(input.pending_promotion, None);
+    }
 
     fn board_rect() -> Rect {
         Rect::from_min_size(Pos2::ZERO, Vec2::splat(800.0))
