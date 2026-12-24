@@ -355,8 +355,7 @@ impl GameSession {
         }
         self.stop_search();
         let Some(engine) = &self.engine else { return };
-        let fen = self.game.current_fen();
-        engine.set_position(&fen, &self.game.uci_moves_to_cursor());
+        engine.set_position(&self.game.start_fen(), &self.game.uci_moves_to_cursor());
         engine.disable_limit_strength();
         engine.go_movetime(self.settings.movetime_ms.min(HINT_MOVETIME_MS));
         self.engine_running = true;
@@ -659,6 +658,17 @@ mod tests {
         try_make_move(&mut s.game, from, to).expect("legal move");
     }
 
+    fn last_position(commands: &Receiver<EngineCmd>) -> (String, Vec<String>) {
+        commands
+            .try_iter()
+            .filter_map(|c| match c {
+                EngineCmd::SetPosition { fen, moves } => Some((fen, moves)),
+                _ => None,
+            })
+            .last()
+            .expect("a position was sent")
+    }
+
     #[test]
     fn analysis_needs_one_update_after_the_position_changes() {
         let (mut s, _commands, _output) = session_with_engine();
@@ -730,6 +740,22 @@ mod tests {
         s.update(0.1);
         assert!(s.eval_score.is_none());
         assert!(s.engine_lines.is_empty());
+    }
+
+    #[test]
+    fn a_hint_sends_the_start_position_with_the_moves_played() {
+        let (mut s, commands, output) = session_with_engine();
+        s.mode = AppMode::Play;
+        play(&mut s, Square::E2, Square::E4);
+        s.update(0.0);
+        output.send(EngineOutput::BestMove("e7e5".into())).unwrap();
+        s.update(0.1);
+        let _ = commands.try_iter().count();
+
+        s.request_hint();
+        let (fen, moves) = last_position(&commands);
+        assert_eq!(fen, s.game.start_fen());
+        assert_eq!(moves, ["e2e4", "e7e5"]);
     }
 
     fn build_setup(board: Board, turn: PieceColor) -> Result<shakmaty::Chess, String> {
