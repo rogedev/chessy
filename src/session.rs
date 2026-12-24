@@ -1,4 +1,4 @@
-use std::path::Path;
+use std::{path::Path, sync::Arc};
 
 use shakmaty::{
     Bitboard, Board, CastlingMode, Color as PieceColor, Piece, Position, Role, Setup, Square,
@@ -42,6 +42,7 @@ pub struct GameSession {
     pub mode: AppMode,
     pub player_color: PieceColor,
     pub engine: Option<UciClient>,
+    on_engine_output: Arc<dyn Fn() + Send + Sync>,
     pub engine_lines: Vec<EngineInfo>,
     pub eval_score: Option<Score>,
     pub engine_running: bool,
@@ -65,13 +66,20 @@ pub struct GameSession {
 }
 
 impl GameSession {
-    pub fn new(settings: Settings) -> Self {
-        let engine = UciClient::new(Path::new(&settings.engine_path)).ok();
+    /// `on_engine_output` runs on a background thread; it should cause a call to `update`.
+    pub fn new(settings: Settings, on_engine_output: impl Fn() + Send + Sync + 'static) -> Self {
+        let mut session = Self::without_engine(settings, Arc::new(on_engine_output));
+        session.connect_engine();
+        session
+    }
+
+    fn without_engine(settings: Settings, on_engine_output: Arc<dyn Fn() + Send + Sync>) -> Self {
         Self {
             game: Game::new(),
             mode: AppMode::Analyze,
             player_color: PieceColor::White,
-            engine,
+            engine: None,
+            on_engine_output,
             engine_lines: vec![],
             eval_score: None,
             engine_running: false,
@@ -114,6 +122,16 @@ impl GameSession {
         sounds
     }
 
+    /// True when the state changed since the last `update` in a way it must act
+    /// on, so it has to run again without waiting for input or engine output.
+    pub fn needs_update(&self) -> bool {
+        // Without an engine `update` cannot start a search, so this would never settle.
+        let search_due =
+            self.engine.is_some() && (self.engine_turn_pending() || self.analysis_is_outdated());
+        let clock_due = self.clock.is_some() && self.clock_plies != self.game.moves.len();
+        search_due || clock_due
+    }
+
     fn engine_turn_pending(&self) -> bool {
         self.mode == AppMode::Play
             && !self.waiting_for_bestmove
@@ -143,8 +161,14 @@ impl GameSession {
         )
     }
 
+    fn connect_engine(&mut self) {
+        let notify = Arc::clone(&self.on_engine_output);
+        let path = Path::new(&self.settings.engine_path);
+        self.engine = UciClient::new(path, move || notify()).ok();
+    }
+
     pub fn reconnect_engine(&mut self) {
-        self.engine = UciClient::new(Path::new(&self.settings.engine_path)).ok();
+        self.connect_engine();
         self.engine_lines.clear();
         self.eval_score = None;
         self.engine_running = false;
@@ -396,13 +420,16 @@ impl GameSession {
         // mutate `self` while handling each message.
         let messages: Vec<EngineOutput> = std::iter::from_fn(|| engine.try_recv()).collect();
 
+        // The search for the position now shown has not started yet.
+        let outdated = self.analysis_is_outdated();
+
         for msg in messages {
             if self.review_run.is_some() {
                 self.review_handle(msg);
                 continue;
             }
             match msg {
-                EngineOutput::Info(_) if self.stale_searches > 0 => {}
+                EngineOutput::Info(_) if self.stale_searches > 0 || outdated => {}
                 EngineOutput::BestMove(_) if self.stale_searches > 0 => {
                     self.stale_searches -= 1;
                 }
@@ -612,7 +639,98 @@ fn infer_castling(board: &Board) -> Bitboard {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::mpsc::{Receiver, Sender};
+
     use super::*;
+    use crate::{chess::input::try_make_move, engine::types::EngineCmd};
+
+    fn session() -> GameSession {
+        GameSession::without_engine(Settings::default(), Arc::new(|| {}))
+    }
+
+    fn session_with_engine() -> (GameSession, Receiver<EngineCmd>, Sender<EngineOutput>) {
+        let (engine, commands, output) = UciClient::fake();
+        let mut s = session();
+        s.engine = Some(engine);
+        (s, commands, output)
+    }
+
+    fn play(s: &mut GameSession, from: Square, to: Square) {
+        try_make_move(&mut s.game, from, to).expect("legal move");
+    }
+
+    #[test]
+    fn analysis_needs_one_update_after_the_position_changes() {
+        let (mut s, _commands, _output) = session_with_engine();
+        assert!(s.needs_update());
+        s.update(0.0);
+        assert!(!s.needs_update());
+
+        play(&mut s, Square::E2, Square::E4);
+        assert!(s.needs_update());
+        s.update(0.1);
+        assert!(!s.needs_update());
+
+        s.game.go_back();
+        assert!(s.needs_update());
+    }
+
+    #[test]
+    fn the_engines_turn_needs_an_update_until_it_is_thinking() {
+        let (mut s, _commands, output) = session_with_engine();
+        s.mode = AppMode::Play;
+        s.update(0.0);
+        assert!(!s.needs_update());
+
+        play(&mut s, Square::E2, Square::E4);
+        assert!(s.needs_update());
+        s.update(0.1);
+        assert!(s.waiting_for_bestmove);
+        assert!(!s.needs_update());
+
+        output.send(EngineOutput::BestMove("e7e5".into())).unwrap();
+        assert_eq!(s.update(0.2), vec![SoundEvent::Move]);
+        assert_eq!(s.game.moves.len(), 2);
+        assert!(!s.needs_update());
+    }
+
+    #[test]
+    fn without_an_engine_no_update_is_ever_needed() {
+        let mut s = session();
+        assert!(!s.needs_update());
+        play(&mut s, Square::E2, Square::E4);
+        s.update(0.0);
+        assert!(!s.needs_update());
+        s.mode = AppMode::Play;
+        assert!(!s.needs_update());
+    }
+
+    #[test]
+    fn a_move_needs_an_update_to_start_the_clock_even_without_an_engine() {
+        let mut s = session();
+        s.mode = AppMode::Play;
+        s.settings.time_control = "5+0".to_string();
+        s.reset_clock();
+        assert!(s.clock.is_some());
+        play(&mut s, Square::E2, Square::E4);
+        assert!(s.needs_update());
+        s.update(1.0);
+        assert!(!s.needs_update());
+    }
+
+    #[test]
+    fn engine_lines_for_a_position_no_longer_shown_are_ignored() {
+        let (mut s, _commands, output) = session_with_engine();
+        s.update(0.0);
+        let mut info = EngineInfo::placeholder(1);
+        info.score = Score::Cp(30);
+        output.send(EngineOutput::Info(info)).unwrap();
+
+        play(&mut s, Square::E2, Square::E4);
+        s.update(0.1);
+        assert!(s.eval_score.is_none());
+        assert!(s.engine_lines.is_empty());
+    }
 
     fn build_setup(board: Board, turn: PieceColor) -> Result<shakmaty::Chess, String> {
         let mut setup = Setup::empty();

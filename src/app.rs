@@ -1,4 +1,4 @@
-use std::path::Path;
+use std::{path::Path, time::Duration};
 
 use egui::{Color32, Context, FontId, Key, RichText, Ui};
 use shakmaty::{Board, Color as PieceColor, Piece, Position, Role};
@@ -41,6 +41,8 @@ const SHORTCUT_COPY_PGN: egui::KeyboardShortcut = egui::KeyboardShortcut::new(
     Key::C,
 );
 
+const ENGINE_REPAINT_INTERVAL: Duration = Duration::from_millis(33);
+
 const BOARD_MARGIN: f32 = 14.0;
 const EVAL_BAR_WIDTH: f32 = 30.0;
 const EVAL_BAR_GAP: f32 = 10.0;
@@ -70,12 +72,16 @@ pub struct ChessyApp {
 }
 
 impl ChessyApp {
-    pub fn new(_cc: &eframe::CreationContext<'_>) -> Self {
+    pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
         let settings = Settings::load();
+        let ctx = cc.egui_ctx.clone();
         let piece_textures = PieceTextures::load(&settings.piece_set);
 
         let mut app = Self {
-            session: GameSession::new(settings),
+            session: GameSession::new(settings, move || {
+                // The engine prints lines in bursts: draw them together.
+                ctx.request_repaint_after(ENGINE_REPAINT_INTERVAL);
+            }),
             show_settings: false,
             flipped: false,
             interaction: BoardInteraction::default(),
@@ -1303,8 +1309,8 @@ impl eframe::App for ChessyApp {
                 }
             });
 
-        // Request continuous repaint while engine is running
-        if self.session.engine_running || self.interaction.drag_from.is_some() {
+        // Something above changed the position: act on it without waiting for input.
+        if self.session.needs_update() {
             ctx.request_repaint();
         }
         if self
@@ -1313,7 +1319,7 @@ impl eframe::App for ChessyApp {
             .as_ref()
             .is_some_and(|c| c.running().is_some())
         {
-            ctx.request_repaint_after(std::time::Duration::from_millis(50));
+            ctx.request_repaint_after(Duration::from_millis(50));
         }
     }
 }
