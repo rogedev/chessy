@@ -10,6 +10,7 @@ use crate::{
     chess::{
         Game, Outcome,
         clock::{self, Clock, format_clock},
+        input::{sound_for_move, try_make_promotion_move, uci_squares},
         material::{captured_pieces, material_balance},
         openings::OpeningBook,
         pgn,
@@ -19,10 +20,9 @@ use crate::{
     ui::{
         Settings,
         analysis::{show_analysis_panel, show_eval_bar},
-        arrows::uci_squares,
         board::{
             BOARD_THEMES, BoardInteraction, BoardStyle, BoardTheme, BoardWidget, PieceTextures,
-            SetupBoardWidget, available_piece_sets, sound_for_move, try_make_promotion_move,
+            SetupBoardWidget, available_piece_sets,
         },
         captured::show_captured,
         graph::show_eval_graph,
