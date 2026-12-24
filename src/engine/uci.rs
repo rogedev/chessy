@@ -15,7 +15,8 @@ pub struct UciClient {
 }
 
 impl UciClient {
-    pub fn new(path: &Path) -> anyhow::Result<Self> {
+    /// `on_output` is called from a background thread whenever `try_recv` has something new.
+    pub fn new(path: &Path, on_output: impl Fn() + Send + 'static) -> anyhow::Result<Self> {
         let mut child = Command::new(path)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -68,24 +69,7 @@ impl UciClient {
         });
 
         // Reader thread: parse UCI output lines
-        let tx_out_clone = tx_out.clone();
-        thread::spawn(move || {
-            let reader = BufReader::new(stdout);
-            for line in reader.lines() {
-                let Ok(line) = line else { break };
-                if line == "readyok" {
-                    let _ = tx_out_clone.send(EngineOutput::Ready);
-                } else if let Some(rest) = line.strip_prefix("bestmove ") {
-                    // Forward "(none)" too: the app counts one bestmove per search.
-                    let best = rest.split_whitespace().next().unwrap_or("").to_string();
-                    let _ = tx_out_clone.send(EngineOutput::BestMove(best));
-                } else if line.starts_with("info ")
-                    && let Some(info) = parse_info(&line)
-                {
-                    let _ = tx_out_clone.send(EngineOutput::Info(info));
-                }
-            }
-        });
+        thread::spawn(move || read_output(BufReader::new(stdout), &tx_out, on_output));
 
         // Send UCI init
         tx_cmd.send(EngineCmd::SetOption {
@@ -98,6 +82,19 @@ impl UciClient {
             rx: rx_out,
             _child: Some(child),
         })
+    }
+
+    /// A client without a process: the test reads its commands and writes its output.
+    #[cfg(test)]
+    pub fn fake() -> (Self, Receiver<EngineCmd>, Sender<EngineOutput>) {
+        let (tx, commands) = mpsc::channel();
+        let (output, rx) = mpsc::channel();
+        let client = Self {
+            tx,
+            rx,
+            _child: None,
+        };
+        (client, commands, output)
     }
 
     pub fn send(&self, cmd: EngineCmd) {
@@ -158,6 +155,26 @@ impl UciClient {
             name: "UCI_LimitStrength".to_string(),
             value: "false".to_string(),
         });
+    }
+}
+
+fn read_output(reader: impl BufRead, tx: &Sender<EngineOutput>, on_output: impl Fn()) {
+    for line in reader.lines() {
+        let Ok(line) = line else { break };
+        let output = if line == "readyok" {
+            EngineOutput::Ready
+        } else if let Some(rest) = line.strip_prefix("bestmove ") {
+            // Forward "(none)" too: the app counts one bestmove per search.
+            EngineOutput::BestMove(rest.split_whitespace().next().unwrap_or("").to_string())
+        } else if let Some(info) = parse_info(&line) {
+            EngineOutput::Info(info)
+        } else {
+            continue;
+        };
+        if tx.send(output).is_err() {
+            break;
+        }
+        on_output();
     }
 }
 
@@ -258,6 +275,23 @@ fn parse_info(line: &str) -> Option<EngineInfo> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn read_output_notifies_once_per_forwarded_line() {
+        let (tx, rx) = mpsc::channel();
+        let calls = std::cell::Cell::new(0);
+        let text = "Stockfish 17\ninfo string hello\nreadyok\n\
+                    info depth 5 multipv 1 score cp 20 pv e2e4\nbestmove e2e4 ponder e7e5\n";
+        read_output(text.as_bytes(), &tx, || calls.set(calls.get() + 1));
+        drop(tx);
+
+        let got: Vec<EngineOutput> = rx.iter().collect();
+        assert_eq!(calls.get(), got.len());
+        assert!(matches!(got[0], EngineOutput::Ready));
+        assert!(matches!(&got[1], EngineOutput::Info(i) if i.depth == 5));
+        assert!(matches!(&got[2], EngineOutput::BestMove(m) if m == "e2e4"));
+        assert_eq!(got.len(), 3);
+    }
 
     #[test]
     fn parses_full_info_line() {

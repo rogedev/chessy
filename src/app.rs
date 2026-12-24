@@ -1,28 +1,26 @@
-use std::path::Path;
+use std::{path::Path, time::Duration};
 
 use egui::{Color32, Context, FontId, Key, RichText, Ui};
-use shakmaty::{
-    Bitboard, Board, CastlingMode, Color as PieceColor, Piece, Position, Role, Setup, Square,
-};
+use shakmaty::{Board, Color as PieceColor, Piece, Position, Role};
 
 use crate::{
     audio::{AudioPlayer, SoundEvent},
     chess::{
-        Game, Outcome,
+        Game,
         clock::{self, Clock, format_clock},
+        input::{try_make_promotion_move, uci_squares},
         material::{captured_pieces, material_balance},
         openings::OpeningBook,
         pgn,
-        review::{PositionEval, Review},
+        review::Review,
     },
-    engine::{EngineInfo, EngineOutput, Score, UciClient},
+    session::{AppMode, GameSession, takeback_plies},
+    settings::Settings,
     ui::{
-        Settings,
         analysis::{show_analysis_panel, show_eval_bar},
-        arrows::uci_squares,
         board::{
             BOARD_THEMES, BoardInteraction, BoardStyle, BoardTheme, BoardWidget, PieceTextures,
-            SetupBoardWidget, available_piece_sets, sound_for_move, try_make_promotion_move,
+            SetupBoardWidget, available_piece_sets,
         },
         captured::show_captured,
         graph::show_eval_graph,
@@ -43,7 +41,7 @@ const SHORTCUT_COPY_PGN: egui::KeyboardShortcut = egui::KeyboardShortcut::new(
     Key::C,
 );
 
-const HINT_MOVETIME_MS: u64 = 1500;
+const ENGINE_REPAINT_INTERVAL: Duration = Duration::from_millis(33);
 
 const BOARD_MARGIN: f32 = 14.0;
 const EVAL_BAR_WIDTH: f32 = 30.0;
@@ -57,56 +55,15 @@ const SKILL_PRESETS: &[(&str, u32)] = &[
     ("Strong", 2400),
 ];
 
-const REVIEW_DEPTH: u8 = 14;
-
-struct ReviewRun {
-    game: Game,
-    start_fen: String,
-    evals: Vec<PositionEval>,
-    latest: Option<Score>,
-    /// False until `readyok`: earlier output belongs to the interrupted analysis.
-    ready: bool,
-}
-
-#[derive(PartialEq, Clone, Copy)]
-pub enum AppMode {
-    Play,
-    Analyze,
-    Setup,
-}
-
 pub struct ChessyApp {
-    game: Game,
-    mode: AppMode,
-    player_color: PieceColor,
-    engine: Option<UciClient>,
-    engine_lines: Vec<EngineInfo>,
-    eval_score: Option<Score>,
-    engine_running: bool,
-    settings: Settings,
+    session: GameSession,
     show_settings: bool,
     flipped: bool,
     interaction: BoardInteraction,
-    last_analyzed_fen: String,
-    waiting_for_bestmove: bool,
     show_about: bool,
     piece_textures: PieceTextures,
     audio: Option<AudioPlayer>,
-    setup_board: Board,
-    setup_turn: PieceColor,
     setup_palette: Option<Piece>,
-    setup_error: Option<String>,
-    review_run: Option<ReviewRun>,
-    review: Option<Review>,
-    clock: Option<Clock>,
-    clock_plies: usize,
-    now: f64,
-    /// Abandoned searches whose output must be ignored when it arrives.
-    stale_searches: u32,
-    waiting_for_hint: bool,
-    hint: Option<(Square, Square, String)>,
-    resigned: Option<PieceColor>,
-    resign_armed: bool,
     applied_theme: Option<bool>,
     pgn_games: Vec<Game>,
     pgn_current: Option<usize>,
@@ -115,43 +72,23 @@ pub struct ChessyApp {
 }
 
 impl ChessyApp {
-    pub fn new(_cc: &eframe::CreationContext<'_>) -> Self {
+    pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
         let settings = Settings::load();
-
-        let engine = UciClient::new(Path::new(&settings.engine_path)).ok();
+        let ctx = cc.egui_ctx.clone();
         let piece_textures = PieceTextures::load(&settings.piece_set);
 
         let mut app = Self {
-            game: Game::new(),
-            mode: AppMode::Analyze,
-            player_color: PieceColor::White,
-            engine,
-            engine_lines: vec![],
-            eval_score: None,
-            engine_running: false,
-            settings,
+            session: GameSession::new(settings, move || {
+                // The engine prints lines in bursts: draw them together.
+                ctx.request_repaint_after(ENGINE_REPAINT_INTERVAL);
+            }),
             show_settings: false,
             flipped: false,
             interaction: BoardInteraction::default(),
-            last_analyzed_fen: String::new(),
-            waiting_for_bestmove: false,
             show_about: false,
             piece_textures,
             audio: AudioPlayer::new(),
-            setup_board: Board::empty(),
-            setup_turn: PieceColor::White,
             setup_palette: None,
-            setup_error: None,
-            review_run: None,
-            review: None,
-            clock: None,
-            clock_plies: 0,
-            now: 0.0,
-            stale_searches: 0,
-            waiting_for_hint: false,
-            hint: None,
-            resigned: None,
-            resign_armed: false,
             applied_theme: None,
             pgn_games: vec![],
             pgn_current: None,
@@ -165,439 +102,17 @@ impl ChessyApp {
             app.open_games(games);
         }
 
-        app.start_analysis();
+        app.session.start_analysis();
         app
     }
 
     fn board_style(&self) -> BoardStyle {
         BoardStyle {
-            theme: BoardTheme::resolve(&self.settings.board_theme, self.settings.dark_theme),
-            show_coordinates: self.settings.show_coordinates,
-        }
-    }
-
-    fn reconnect_engine(&mut self) {
-        self.engine = UciClient::new(Path::new(&self.settings.engine_path)).ok();
-        self.engine_lines.clear();
-        self.eval_score = None;
-        self.engine_running = false;
-        self.stale_searches = 0;
-        self.waiting_for_bestmove = false;
-        self.waiting_for_hint = false;
-        if let Some(engine) = &self.engine {
-            if self.settings.limit_strength {
-                engine.set_elo(self.settings.engine_elo);
-            } else {
-                engine.disable_limit_strength();
-            }
-        }
-    }
-
-    fn start_analysis(&mut self) {
-        self.review_run = None;
-        let Some(engine) = &self.engine else { return };
-        let fen = self.game.current_fen();
-        if fen == self.last_analyzed_fen && self.engine_running {
-            return;
-        }
-        let uci_moves = self.game.uci_moves_to_cursor();
-        if self.engine_running {
-            engine.stop();
-            self.stale_searches += 1;
-        }
-        engine.set_position(&self.game.start_fen(), &uci_moves);
-        engine.go_depth(self.settings.analysis_depth, self.settings.multipv);
-        self.engine_running = true;
-        self.last_analyzed_fen = fen;
-        self.engine_lines.clear();
-    }
-
-    fn request_engine_move(&mut self) {
-        let Some(engine) = &self.engine else { return };
-        let uci_moves = self.game.uci_moves_to_cursor();
-        if self.engine_running {
-            engine.stop();
-            self.stale_searches += 1;
-        }
-        engine.set_position(&self.game.start_fen(), &uci_moves);
-        if self.settings.limit_strength {
-            engine.set_elo(self.settings.engine_elo);
-        } else {
-            engine.disable_limit_strength();
-        }
-        match &self.clock {
-            Some(clock) => engine.go_clock(
-                clock.remaining_ms(PieceColor::White).max(1) as u64,
-                clock.remaining_ms(PieceColor::Black).max(1) as u64,
-                clock.increment_ms() as u64,
-                clock.increment_ms() as u64,
-                self.settings.movetime_ms,
+            theme: BoardTheme::resolve(
+                &self.session.settings.board_theme,
+                self.session.settings.dark_theme,
             ),
-            None => engine.go_movetime(self.settings.movetime_ms),
-        }
-        self.engine_running = true;
-        self.waiting_for_bestmove = true;
-        self.waiting_for_hint = false;
-        self.engine_lines.clear();
-    }
-
-    fn start_review(&mut self) {
-        let Some(engine) = &self.engine else { return };
-        if self.game.moves.is_empty() {
-            return;
-        }
-        engine.stop();
-        engine.is_ready();
-        self.review = None;
-        self.review_run = Some(ReviewRun {
-            start_fen: self.game.start_fen(),
-            game: self.game.clone(),
-            evals: vec![],
-            latest: None,
-            ready: false,
-        });
-        self.engine_running = true;
-        self.engine_lines.clear();
-    }
-
-    fn cancel_review(&mut self) {
-        if self.review_run.take().is_some() {
-            if let Some(engine) = &self.engine {
-                engine.stop();
-            }
-            self.engine_running = false;
-            self.last_analyzed_fen.clear();
-        }
-    }
-
-    fn review_advance(&mut self) {
-        let Some(run) = &mut self.review_run else {
-            return;
-        };
-
-        while let Some(pos) = run.game.positions.get(run.evals.len()) {
-            match PositionEval::terminal(pos) {
-                Some(eval) => run.evals.push(eval),
-                None => break,
-            }
-        }
-
-        let ply = run.evals.len();
-        if ply < run.game.positions.len() {
-            if let Some(engine) = &self.engine {
-                run.latest = None;
-                engine.set_position(&run.start_fen, &run.game.uci_moves(ply));
-                engine.go_depth(REVIEW_DEPTH, 1);
-            }
-            return;
-        }
-
-        let run = self.review_run.take().expect("checked above");
-        self.review = Review::build(&run.game, run.evals);
-        self.engine_running = false;
-        self.last_analyzed_fen.clear();
-    }
-
-    fn review_handle(&mut self, msg: EngineOutput) {
-        let Some(run) = &mut self.review_run else {
-            return;
-        };
-        match msg {
-            EngineOutput::Ready => {
-                run.ready = true;
-                self.review_advance();
-            }
-            _ if !run.ready => {}
-            EngineOutput::Info(info) => {
-                if info.multipv == 1 && !info.pv.is_empty() {
-                    run.latest = Some(info.score);
-                }
-            }
-            EngineOutput::BestMove(best) => {
-                let ply = run.evals.len();
-                if let Some(pos) = run.game.positions.get(ply) {
-                    let score = run.latest.take().unwrap_or(Score::Cp(0));
-                    run.evals
-                        .push(PositionEval::from_engine(&score, pos.turn(), best));
-                }
-                self.review_advance();
-            }
-        }
-    }
-
-    fn review_progress(&self) -> Option<f32> {
-        self.review_run
-            .as_ref()
-            .map(|run| run.evals.len() as f32 / run.game.positions.len() as f32)
-    }
-
-    fn current_review(&self) -> Option<&Review> {
-        self.review.as_ref().filter(|r| r.matches(&self.game))
-    }
-
-    fn stop_search(&mut self) {
-        if self.engine_running
-            && let Some(engine) = &self.engine
-        {
-            engine.stop();
-            self.stale_searches += 1;
-        }
-        self.engine_running = false;
-        self.waiting_for_bestmove = false;
-        self.waiting_for_hint = false;
-    }
-
-    fn play_is_over(&self) -> bool {
-        self.resigned.is_some() || self.flagged().is_some() || self.game.outcome().is_some()
-    }
-
-    fn players_turn(&self) -> bool {
-        self.mode == AppMode::Play
-            && !self.play_is_over()
-            && self.game.at_end()
-            && self.game.current_position().turn() == self.player_color
-    }
-
-    fn request_hint(&mut self) {
-        if !self.players_turn() || self.engine.is_none() {
-            return;
-        }
-        self.stop_search();
-        let Some(engine) = &self.engine else { return };
-        let fen = self.game.current_fen();
-        engine.set_position(&fen, &self.game.uci_moves_to_cursor());
-        engine.disable_limit_strength();
-        engine.go_movetime(self.settings.movetime_ms.min(HINT_MOVETIME_MS));
-        self.engine_running = true;
-        self.waiting_for_hint = true;
-        self.hint = None;
-    }
-
-    fn takeback(&mut self) {
-        let player_to_move = self.game.positions[self.game.moves.len()].turn() == self.player_color;
-        let plies = takeback_plies(self.game.moves.len(), player_to_move);
-        if plies == 0 {
-            return;
-        }
-        self.stop_search();
-        self.game.take_back(plies);
-        self.game
-            .headers
-            .insert("Result".to_string(), "*".to_string());
-        self.resigned = None;
-        self.resign_armed = false;
-        self.hint = None;
-        self.interaction.selected = None;
-        self.interaction.pending_promotion = None;
-    }
-
-    fn resign(&mut self) {
-        if self.mode != AppMode::Play || self.play_is_over() {
-            return;
-        }
-        self.stop_search();
-        self.resigned = Some(self.player_color);
-        self.resign_armed = false;
-        self.hint = None;
-        let result = match self.player_color {
-            PieceColor::White => "0-1",
-            PieceColor::Black => "1-0",
-        };
-        self.game
-            .headers
-            .insert("Result".to_string(), result.to_string());
-    }
-
-    fn play_from_here(&mut self) {
-        self.stop_search();
-        self.game.truncate_to_cursor();
-        self.game
-            .headers
-            .insert("Result".to_string(), "*".to_string());
-        self.player_color = self.game.current_position().turn();
-        self.flipped = self.player_color == PieceColor::Black;
-        self.mode = AppMode::Play;
-        self.resigned = None;
-        self.resign_armed = false;
-        self.hint = None;
-        self.engine_lines.clear();
-        self.interaction.selected = None;
-    }
-
-    fn poll_engine(&mut self) {
-        let Some(engine) = &self.engine else { return };
-        // Drain all pending output first so the engine borrow ends before we
-        // mutate `self` while handling each message.
-        let messages: Vec<EngineOutput> = std::iter::from_fn(|| engine.try_recv()).collect();
-
-        for msg in messages {
-            if self.review_run.is_some() {
-                self.review_handle(msg);
-                continue;
-            }
-            match msg {
-                EngineOutput::Info(_) if self.stale_searches > 0 => {}
-                EngineOutput::BestMove(_) if self.stale_searches > 0 => {
-                    self.stale_searches -= 1;
-                }
-                EngineOutput::Info(info) => self.upsert_engine_line(info),
-                EngineOutput::BestMove(mv_str) => {
-                    self.engine_running = false;
-                    if self.waiting_for_hint {
-                        self.waiting_for_hint = false;
-                        self.hint = uci_squares(&mv_str)
-                            .map(|(from, to)| (from, to, self.game.current_fen()));
-                    } else if self.waiting_for_bestmove && self.mode == AppMode::Play {
-                        self.waiting_for_bestmove = false;
-                        if self.game.make_uci_move(&mv_str).is_ok() {
-                            self.play_nav_sound();
-                        }
-                    }
-                }
-                EngineOutput::Ready => {}
-            }
-        }
-    }
-
-    /// Store an engine line at its MultiPV slot, growing `engine_lines` with
-    /// placeholders if a higher-numbered line arrives before the lower ones.
-    fn upsert_engine_line(&mut self, mut info: EngineInfo) {
-        if self.game.current_position().turn() != PieceColor::White {
-            info.score = info.score.negated();
-        }
-
-        if info.multipv == 1 {
-            self.eval_score = Some(info.score.clone());
-        }
-
-        let idx = info.multipv.saturating_sub(1) as usize;
-        while self.engine_lines.len() <= idx {
-            let slot = self.engine_lines.len() as u8 + 1;
-            self.engine_lines.push(EngineInfo::placeholder(slot));
-        }
-        self.engine_lines[idx] = info;
-    }
-
-    fn reset_clock(&mut self) {
-        self.clock = (self.mode == AppMode::Play)
-            .then(|| clock::preset(&self.settings.time_control))
-            .flatten()
-            .map(Clock::new);
-        self.clock_plies = self.game.moves.len();
-    }
-
-    fn update_clock(&mut self) {
-        let now = self.now;
-        let active = self.mode == AppMode::Play && !self.play_is_over();
-        let Some(clock) = &mut self.clock else { return };
-
-        let plies = self.game.moves.len();
-        for before in self
-            .game
-            .positions
-            .iter()
-            .take(plies)
-            .skip(self.clock_plies)
-        {
-            clock.on_move(before.turn(), now);
-        }
-        self.clock_plies = plies;
-
-        if active {
-            clock.tick(now);
-        } else {
-            clock.pause(now);
-        }
-
-        if let Some(loser) = clock.flagged()
-            && self.game.headers.get("Result").map(String::as_str) == Some("*")
-        {
-            let result = match loser {
-                PieceColor::White => "0-1",
-                PieceColor::Black => "1-0",
-            };
-            self.game
-                .headers
-                .insert("Result".to_string(), result.to_string());
-            if let Some(engine) = &self.engine {
-                engine.stop();
-            }
-            self.waiting_for_bestmove = false;
-        }
-    }
-
-    fn flagged(&self) -> Option<PieceColor> {
-        self.clock.as_ref().and_then(Clock::flagged)
-    }
-
-    fn new_game(&mut self) {
-        self.game = Game::new();
-        self.reset_clock();
-        self.engine_lines.clear();
-        self.eval_score = None;
-        self.interaction.selected = None;
-        self.interaction.drag_from = None;
-        self.interaction.drag_pos = None;
-        self.stop_search();
-        self.last_analyzed_fen = String::new();
-        self.interaction.pending_promotion = None;
-        self.resigned = None;
-        self.resign_armed = false;
-        self.hint = None;
-
-        if self.mode == AppMode::Analyze {
-            self.start_analysis();
-        } else {
-            // In play mode, if player is black, engine makes first move
-            if self.player_color == PieceColor::Black {
-                self.request_engine_move();
-            }
-        }
-    }
-
-    /// Replace the current game and reset analysis state, optionally switching
-    /// to analyze mode.
-    fn load_game(&mut self, game: Game, switch_to_analyze: bool) {
-        self.game = game;
-        self.clock = None;
-        self.clock_plies = self.game.moves.len();
-        self.engine_lines.clear();
-        self.eval_score = None;
-        self.interaction.selected = None;
-        self.resigned = None;
-        self.resign_armed = false;
-        self.hint = None;
-        if switch_to_analyze {
-            self.mode = AppMode::Analyze;
-        }
-        self.start_analysis();
-    }
-
-    fn enter_setup(&mut self) {
-        let pos = self.game.current_position();
-        self.setup_board = pos.board().clone();
-        self.setup_turn = pos.turn();
-        self.setup_palette = None;
-        self.setup_error = None;
-        self.engine_lines.clear();
-        self.mode = AppMode::Setup;
-    }
-
-    fn analyze_setup_position(&mut self) {
-        let mut setup = Setup::empty();
-        setup.board = self.setup_board.clone();
-        setup.turn = self.setup_turn;
-        setup.castling_rights = infer_castling(&self.setup_board);
-
-        match setup.position::<shakmaty::Chess>(CastlingMode::Standard) {
-            Ok(pos) => {
-                self.setup_error = None;
-                self.load_game(Game::from_position(pos), true);
-            }
-
-            Err(e) => {
-                self.setup_error = Some(format!("Invalid position: {e}"));
-            }
+            show_coordinates: self.session.settings.show_coordinates,
         }
     }
 
@@ -619,13 +134,13 @@ impl ChessyApp {
         self.pgn_filter.clear();
         self.pgn_games = games;
         self.pgn_current = Some(0);
-        self.load_game(first, true);
+        self.session.load_game(first, true);
     }
 
     fn pick_game(&mut self, idx: usize) {
         if let Some(game) = self.pgn_games.get(idx).cloned() {
             self.pgn_current = Some(idx);
-            self.load_game(game, true);
+            self.session.load_game(game, true);
         }
     }
 
@@ -634,7 +149,7 @@ impl ChessyApp {
             .add_filter("PGN files", &["pgn"])
             .save_file()
         {
-            let _ = pgn::save_pgn(std::slice::from_ref(&self.game), &path);
+            let _ = pgn::save_pgn(std::slice::from_ref(&self.session.game), &path);
         }
     }
 
@@ -650,7 +165,7 @@ impl ChessyApp {
         // Accept either a raw FEN or a full PGN; the PGN path also switches to
         // analyze mode.
         if let Ok(game) = Game::from_fen(text) {
-            self.load_game(game, false);
+            self.session.load_game(game, false);
         } else {
             self.open_games(pgn::load_pgn_str(text));
         }
@@ -658,13 +173,13 @@ impl ChessyApp {
 
     fn copy_pgn(&self) {
         if let Ok(mut clipboard) = arboard::Clipboard::new() {
-            let _ = clipboard.set_text(self.game.to_pgn());
+            let _ = clipboard.set_text(self.session.game.to_pgn());
         }
     }
 
     fn copy_fen(&self) {
         if let Ok(mut clipboard) = arboard::Clipboard::new() {
-            let _ = clipboard.set_text(self.game.current_fen());
+            let _ = clipboard.set_text(self.session.game.current_fen());
         }
     }
 
@@ -683,7 +198,7 @@ impl ChessyApp {
         }
 
         if new_game {
-            self.new_game();
+            self.session.new_game();
         }
 
         if open_pgn {
@@ -696,27 +211,21 @@ impl ChessyApp {
 
         ctx.input(|i| {
             if i.key_pressed(Key::ArrowLeft) {
-                self.game.go_back();
-                self.interaction.selected = None;
-                self.interaction.drag_from = None;
+                self.session.game.go_back();
                 self.play_nav_sound();
             }
 
             if i.key_pressed(Key::ArrowRight) {
-                self.game.go_forward();
-                self.interaction.selected = None;
-                self.interaction.drag_from = None;
+                self.session.game.go_forward();
                 self.play_nav_sound();
             }
 
             if i.key_pressed(Key::Home) {
-                self.game.go_to_start();
-                self.interaction.selected = None;
+                self.session.game.go_to_start();
             }
 
             if i.key_pressed(Key::End) {
-                self.game.go_to_end();
-                self.interaction.selected = None;
+                self.session.game.go_to_end();
                 self.play_nav_sound();
             }
 
@@ -727,26 +236,23 @@ impl ChessyApp {
     }
 
     fn play_move_sound(&self, event: SoundEvent) {
-        let Some(audio) = &self.audio else { return };
-        audio.play(game_end_sound(
-            event,
-            self.game.outcome(),
-            (self.mode == AppMode::Play).then_some(self.player_color),
-        ));
+        self.play_sound(self.session.final_sound(event));
     }
 
     fn play_nav_sound(&self) {
-        let cursor = self.game.cursor;
-        if cursor == 0 {
-            return;
+        if let Some(sound) = self.session.last_move_sound() {
+            self.play_sound(sound);
         }
-        let m = self.game.moves[cursor - 1];
-        let event = sound_for_move(&m, self.game.current_position());
-        self.play_move_sound(event);
+    }
+
+    fn play_sound(&self, event: SoundEvent) {
+        if let Some(audio) = &self.audio {
+            audio.play(event);
+        }
     }
 
     fn show_menu_bar(&mut self, ui: &mut Ui) {
-        let weak = Palette::new(self.settings.dark_theme).text_weak;
+        let weak = Palette::new(self.session.settings.dark_theme).text_weak;
         let ctx = ui.ctx().clone();
         let menu_item = |ui: &mut Ui, label: &str, shortcut: Option<&egui::KeyboardShortcut>| {
             let mut button = egui::Button::new(label);
@@ -763,7 +269,7 @@ impl ChessyApp {
         egui::MenuBar::new().ui(ui, |ui| {
             ui.menu_button("File", |ui| {
                 if menu_item(ui, "New Game", Some(&SHORTCUT_NEW_GAME)) {
-                    self.new_game();
+                    self.session.new_game();
                     ui.close();
                 }
                 ui.separator();
@@ -803,60 +309,62 @@ impl ChessyApp {
             ui.menu_button("Game", |ui| {
                 section(ui, "Mode");
                 if ui
-                    .selectable_label(self.mode == AppMode::Analyze, "Analyze")
+                    .selectable_label(self.session.mode == AppMode::Analyze, "Analyze")
                     .clicked()
                 {
-                    self.stop_search();
-                    self.mode = AppMode::Analyze;
-                    self.last_analyzed_fen.clear();
-                    self.start_analysis();
+                    self.session.stop_search();
+                    self.session.mode = AppMode::Analyze;
+                    self.session.last_analyzed_fen.clear();
+                    self.session.start_analysis();
                     ui.close();
                 }
                 if ui
-                    .selectable_label(self.mode == AppMode::Play, "Play vs Engine")
+                    .selectable_label(self.session.mode == AppMode::Play, "Play vs Engine")
                     .clicked()
                 {
-                    self.stop_search();
-                    self.mode = AppMode::Play;
-                    self.engine_lines.clear();
-                    if self.game.moves.is_empty() {
-                        self.reset_clock();
+                    self.session.stop_search();
+                    self.session.mode = AppMode::Play;
+                    self.session.engine_lines.clear();
+                    if self.session.game.moves.is_empty() {
+                        self.session.reset_clock();
                     }
                     ui.close();
                 }
                 if ui
                     .add_enabled(
-                        self.mode != AppMode::Setup && !self.game.is_game_over(),
+                        self.session.mode != AppMode::Setup && !self.session.game.is_game_over(),
                         egui::Button::new("Play from Current Position"),
                     )
                     .on_hover_text("Play the engine from this position, as the side to move")
                     .clicked()
                 {
-                    self.play_from_here();
+                    self.session.play_from_here();
+                    self.flipped = self.session.player_color == PieceColor::Black;
                     ui.close();
                 }
                 if ui
-                    .selectable_label(self.mode == AppMode::Setup, "Set Up Position")
+                    .selectable_label(self.session.mode == AppMode::Setup, "Set Up Position")
                     .clicked()
                 {
-                    self.enter_setup();
+                    self.session.enter_setup();
+                    self.setup_palette = None;
                     ui.close();
                 }
                 ui.separator();
                 section(ui, "Play as");
                 if ui
-                    .selectable_label(self.player_color == PieceColor::White, "White")
+                    .selectable_label(self.session.player_color == PieceColor::White, "White")
                     .clicked()
                 {
-                    self.player_color = PieceColor::White;
+                    self.session.player_color = PieceColor::White;
                     self.flipped = false;
                     ui.close();
                 }
                 if ui
-                    .selectable_label(self.player_color == PieceColor::Black, "Black")
+                    .selectable_label(self.session.player_color == PieceColor::Black, "Black")
                     .clicked()
                 {
-                    self.player_color = PieceColor::Black;
+                    self.session.player_color = PieceColor::Black;
                     self.flipped = true;
                     ui.close();
                 }
@@ -866,13 +374,13 @@ impl ChessyApp {
                     ui.set_max_width(190.0);
                     for (label, _) in clock::PRESETS {
                         if ui
-                            .selectable_label(self.settings.time_control == *label, *label)
+                            .selectable_label(self.session.settings.time_control == *label, *label)
                             .clicked()
                         {
-                            self.settings.time_control = label.to_string();
-                            self.settings.save();
-                            if self.game.moves.is_empty() {
-                                self.reset_clock();
+                            self.session.settings.time_control = label.to_string();
+                            self.session.settings.save();
+                            if self.session.game.moves.is_empty() {
+                                self.session.reset_clock();
                             }
                         }
                     }
@@ -887,40 +395,40 @@ impl ChessyApp {
                     self.flipped = !self.flipped;
                     ui.close();
                 }
-                let mut engine_arrow = self.settings.engine_arrow;
+                let mut engine_arrow = self.session.settings.engine_arrow;
                 if ui
                     .checkbox(&mut engine_arrow, "Best-Move Arrow")
                     .on_hover_text("Show the engine's first choice on the board while analyzing")
                     .changed()
                 {
-                    self.settings.engine_arrow = engine_arrow;
-                    self.settings.save();
+                    self.session.settings.engine_arrow = engine_arrow;
+                    self.session.settings.save();
                 }
-                let mut animate = self.settings.animate_moves;
+                let mut animate = self.session.settings.animate_moves;
                 if ui
                     .checkbox(&mut animate, "Animate Moves")
                     .on_hover_text("Slide pieces between squares")
                     .changed()
                 {
-                    self.settings.animate_moves = animate;
-                    self.settings.save();
+                    self.session.settings.animate_moves = animate;
+                    self.session.settings.save();
                 }
                 ui.separator();
                 section(ui, "Theme");
                 if ui
-                    .selectable_label(self.settings.dark_theme, "Dark")
+                    .selectable_label(self.session.settings.dark_theme, "Dark")
                     .clicked()
                 {
-                    self.settings.dark_theme = true;
-                    self.settings.save();
+                    self.session.settings.dark_theme = true;
+                    self.session.settings.save();
                     ui.close();
                 }
                 if ui
-                    .selectable_label(!self.settings.dark_theme, "Light")
+                    .selectable_label(!self.session.settings.dark_theme, "Light")
                     .clicked()
                 {
-                    self.settings.dark_theme = false;
-                    self.settings.save();
+                    self.session.settings.dark_theme = false;
+                    self.session.settings.save();
                     ui.close();
                 }
             });
@@ -931,8 +439,8 @@ impl ChessyApp {
                     ui.close();
                 }
                 ui.separator();
-                let (dot_color, engine_status) = if self.engine.is_some() {
-                    if self.engine_running {
+                let (dot_color, engine_status) = if self.session.engine.is_some() {
+                    if self.session.engine_running {
                         (Color32::from_rgb(230, 180, 40), "Analyzing")
                     } else {
                         (Color32::from_rgb(70, 180, 70), "Ready")
@@ -945,7 +453,7 @@ impl ChessyApp {
                     ui.label(RichText::new(engine_status).small().color(weak));
                 });
 
-                if self.engine.is_none() {
+                if self.session.engine.is_none() {
                     ui.label(
                         RichText::new("Set the Stockfish path in Settings")
                             .small()
@@ -983,16 +491,16 @@ impl ChessyApp {
 
             // Mode + engine status indicator on the right
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                let mode_str = match self.mode {
+                let mode_str = match self.session.mode {
                     AppMode::Analyze => "Analysis",
-                    AppMode::Play => match self.player_color {
+                    AppMode::Play => match self.session.player_color {
                         PieceColor::White => "Play · White",
                         PieceColor::Black => "Play · Black",
                     },
                     AppMode::Setup => "Setup",
                 };
                 ui.label(RichText::new(mode_str).small().color(weak));
-                if self.engine.is_none() {
+                if self.session.engine.is_none() {
                     ui.label(
                         RichText::new("engine offline")
                             .small()
@@ -1004,19 +512,19 @@ impl ChessyApp {
     }
 
     fn show_settings_window(&mut self, ctx: &Context) {
-        let mut engine_path = self.settings.engine_path.clone();
-        let mut limit_strength = self.settings.limit_strength;
-        let mut engine_elo = self.settings.engine_elo;
-        let mut analysis_depth = self.settings.analysis_depth;
-        let mut movetime_ms = self.settings.movetime_ms;
-        let mut multipv = self.settings.multipv;
-        let mut piece_set = self.settings.piece_set.clone();
-        let mut board_theme = self.settings.board_theme.clone();
-        let mut show_coordinates = self.settings.show_coordinates;
+        let mut engine_path = self.session.settings.engine_path.clone();
+        let mut limit_strength = self.session.settings.limit_strength;
+        let mut engine_elo = self.session.settings.engine_elo;
+        let mut analysis_depth = self.session.settings.analysis_depth;
+        let mut movetime_ms = self.session.settings.movetime_ms;
+        let mut multipv = self.session.settings.multipv;
+        let mut piece_set = self.session.settings.piece_set.clone();
+        let mut board_theme = self.session.settings.board_theme.clone();
+        let mut show_coordinates = self.session.settings.show_coordinates;
         let piece_sets = available_piece_sets();
         let mut close = false;
         let mut apply = false;
-        let palette = Palette::new(self.settings.dark_theme);
+        let palette = Palette::new(self.session.settings.dark_theme);
 
         egui::Window::new("Settings")
             .resizable(false)
@@ -1158,24 +666,24 @@ impl ChessyApp {
                 });
             });
 
-        self.settings.engine_path = engine_path;
-        self.settings.limit_strength = limit_strength;
-        self.settings.engine_elo = engine_elo;
-        self.settings.analysis_depth = analysis_depth;
-        self.settings.movetime_ms = movetime_ms;
-        self.settings.multipv = multipv;
-        self.settings.piece_set = piece_set;
-        self.settings.board_theme = board_theme;
-        self.settings.show_coordinates = show_coordinates;
+        self.session.settings.engine_path = engine_path;
+        self.session.settings.limit_strength = limit_strength;
+        self.session.settings.engine_elo = engine_elo;
+        self.session.settings.analysis_depth = analysis_depth;
+        self.session.settings.movetime_ms = movetime_ms;
+        self.session.settings.multipv = multipv;
+        self.session.settings.piece_set = piece_set;
+        self.session.settings.board_theme = board_theme;
+        self.session.settings.show_coordinates = show_coordinates;
 
         if close {
             self.show_settings = false;
         }
         if apply {
-            self.settings.save();
-            self.reconnect_engine();
-            self.start_analysis();
-            self.piece_textures = PieceTextures::load(&self.settings.piece_set);
+            self.session.settings.save();
+            self.session.reconnect_engine();
+            self.session.start_analysis();
+            self.piece_textures = PieceTextures::load(&self.session.settings.piece_set);
         }
     }
 
@@ -1201,12 +709,12 @@ impl ChessyApp {
     }
 
     fn show_review_panel(&mut self, ui: &mut Ui, text_col: Color32) {
-        let weak = Palette::new(self.settings.dark_theme).text_weak;
-        if let Some(progress) = self.review_progress() {
+        let weak = Palette::new(self.session.settings.dark_theme).text_weak;
+        if let Some(progress) = self.session.review_progress() {
             ui.add_space(2.0);
             ui.horizontal(|ui| {
                 if ui.button("Cancel").clicked() {
-                    self.cancel_review();
+                    self.session.cancel_review();
                 }
                 ui.add(
                     egui::ProgressBar::new(progress)
@@ -1216,16 +724,16 @@ impl ChessyApp {
             return;
         }
 
-        let Some(review) = self.current_review() else {
+        let Some(review) = self.session.current_review() else {
             ui.add_space(2.0);
-            let enabled = self.engine.is_some() && !self.game.moves.is_empty();
+            let enabled = self.session.engine.is_some() && !self.session.game.moves.is_empty();
             if ui
                 .add_enabled(enabled, egui::Button::new("Review Game"))
                 .on_hover_text("Have the engine judge every move of this game")
                 .on_disabled_hover_text("Needs an engine and at least one move")
                 .clicked()
             {
-                self.start_review();
+                self.session.start_review();
             }
             return;
         };
@@ -1256,20 +764,25 @@ impl ChessyApp {
             });
 
         ui.add_space(4.0);
-        let jump = show_eval_graph(ui, &review.white_win(), &review.classes(), self.game.cursor);
+        let jump = show_eval_graph(
+            ui,
+            &review.white_win(),
+            &review.classes(),
+            self.session.game.cursor,
+        );
         if let Some(idx) = jump
-            && idx != self.game.cursor
+            && idx != self.session.game.cursor
         {
-            self.game.go_to(idx);
-            self.interaction.selected = None;
+            self.session.game.go_to(idx);
         }
     }
 
     fn show_play_controls(&mut self, ui: &mut Ui) {
-        let weak = Palette::new(self.settings.dark_theme).text_weak;
-        let player_to_move = self.game.positions[self.game.moves.len()].turn() == self.player_color;
-        let can_take_back = takeback_plies(self.game.moves.len(), player_to_move) > 0;
-        let can_act = self.players_turn();
+        let weak = Palette::new(self.session.settings.dark_theme).text_weak;
+        let player_to_move = self.session.game.positions[self.session.game.moves.len()].turn()
+            == self.session.player_color;
+        let can_take_back = takeback_plies(self.session.game.moves.len(), player_to_move) > 0;
+        let can_act = self.session.players_turn();
 
         ui.horizontal(|ui| {
             if ui
@@ -1277,44 +790,44 @@ impl ChessyApp {
                 .on_hover_text("Undo your last move")
                 .clicked()
             {
-                self.takeback();
+                self.session.takeback();
             }
 
             if ui
                 .add_enabled(
-                    can_act && self.engine.is_some() && !self.waiting_for_hint,
+                    can_act && self.session.engine.is_some() && !self.session.waiting_for_hint,
                     egui::Button::new("Hint"),
                 )
                 .on_hover_text("Show the engine's suggestion for your move")
                 .clicked()
             {
-                self.request_hint();
+                self.session.request_hint();
             }
 
-            if self.play_is_over() {
+            if self.session.play_is_over() {
                 if ui.button("New Game").clicked() {
-                    self.new_game();
+                    self.session.new_game();
                 }
-            } else if self.resign_armed {
+            } else if self.session.resign_armed {
                 if ui
                     .button(RichText::new("Confirm resign").color(Color32::from_rgb(220, 80, 80)))
                     .clicked()
                 {
-                    self.resign();
+                    self.session.resign();
                 }
                 if ui.button("Cancel").clicked() {
-                    self.resign_armed = false;
+                    self.session.resign_armed = false;
                 }
             } else if ui.button("Resign").clicked() {
-                self.resign_armed = true;
+                self.session.resign_armed = true;
             }
         });
 
-        let status = if self.waiting_for_hint {
+        let status = if self.session.waiting_for_hint {
             Some("Finding a hint…")
-        } else if self.waiting_for_bestmove {
+        } else if self.session.waiting_for_bestmove {
             Some("Engine is thinking…")
-        } else if self.engine.is_none() {
+        } else if self.session.engine.is_none() {
             Some("Engine offline: set its path in Engine → Settings")
         } else {
             None
@@ -1325,7 +838,7 @@ impl ChessyApp {
     }
 
     fn show_setup_panel(&mut self, ui: &mut Ui) {
-        let weak = Palette::new(self.settings.dark_theme).text_weak;
+        let weak = Palette::new(self.session.settings.dark_theme).text_weak;
         ui.label(RichText::new("Set Up Position").strong());
         ui.add_space(6.0);
 
@@ -1333,17 +846,17 @@ impl ChessyApp {
 
         ui.horizontal(|ui| {
             if ui
-                .selectable_label(self.setup_turn == PieceColor::White, "White")
+                .selectable_label(self.session.setup_turn == PieceColor::White, "White")
                 .clicked()
             {
-                self.setup_turn = PieceColor::White;
+                self.session.setup_turn = PieceColor::White;
             }
 
             if ui
-                .selectable_label(self.setup_turn == PieceColor::Black, "Black")
+                .selectable_label(self.session.setup_turn == PieceColor::Black, "Black")
                 .clicked()
             {
-                self.setup_turn = PieceColor::Black;
+                self.session.setup_turn = PieceColor::Black;
             }
         });
 
@@ -1400,13 +913,13 @@ impl ChessyApp {
 
         ui.horizontal(|ui| {
             if ui.button("Clear board").clicked() {
-                self.setup_board = Board::empty();
-                self.setup_error = None;
+                self.session.setup_board = Board::empty();
+                self.session.setup_error = None;
             }
             if ui.button("Start position").clicked() {
-                self.setup_board = Board::new();
-                self.setup_turn = PieceColor::White;
-                self.setup_error = None;
+                self.session.setup_board = Board::new();
+                self.session.setup_turn = PieceColor::White;
+                self.session.setup_error = None;
             }
         });
 
@@ -1416,23 +929,23 @@ impl ChessyApp {
             .button(RichText::new("Analyze Position").strong())
             .clicked()
         {
-            self.analyze_setup_position();
+            self.session.analyze_setup_position();
         }
 
-        if let Some(err) = &self.setup_error {
+        if let Some(err) = &self.session.setup_error {
             ui.add_space(6.0);
             ui.label(RichText::new(err).color(Color32::from_rgb(220, 80, 80)));
         }
     }
 
     fn show_promotion_dialog(&mut self, ctx: &Context) {
-        let weak = Palette::new(self.settings.dark_theme).text_weak;
+        let weak = Palette::new(self.session.settings.dark_theme).text_weak;
         let Some((from, to)) = self.interaction.pending_promotion else {
             return;
         };
         let mut chosen_role: Option<Role> = None;
 
-        let color = self.game.current_position().turn();
+        let color = self.session.game.current_position().turn();
         let mut cancelled = ctx.input(|i| i.key_pressed(Key::Escape));
 
         egui::Window::new("Promote Pawn")
@@ -1483,7 +996,7 @@ impl ChessyApp {
         }
 
         if let Some(role) = chosen_role {
-            if let Some(event) = try_make_promotion_move(&mut self.game, from, to, role) {
+            if let Some(event) = try_make_promotion_move(&mut self.session.game, from, to, role) {
                 self.play_move_sound(event);
             }
             self.interaction.pending_promotion = None;
@@ -1495,37 +1008,17 @@ impl eframe::App for ChessyApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
 
-        self.now = ctx.input(|i| i.time);
-        self.poll_engine();
         self.handle_keyboard(&ctx);
-        self.update_clock();
+        for sound in self.session.update(ctx.input(|i| i.time)) {
+            self.play_sound(sound);
+        }
+        self.interaction.sync(self.session.game.current_position());
 
-        // Trigger engine move if it's the engine's turn in play mode
-        if self.mode == AppMode::Play
-            && !self.waiting_for_bestmove
-            && !self.play_is_over()
-            && self.game.at_end()
-            && self.game.current_position().turn() != self.player_color
-        {
-            self.request_engine_move();
+        if self.applied_theme != Some(self.session.settings.dark_theme) {
+            theme::apply(&ctx, self.session.settings.dark_theme);
+            self.applied_theme = Some(self.session.settings.dark_theme);
         }
-
-        // Restart analysis when cursor moves in analyze mode
-        if self.review_run.is_some() && self.mode != AppMode::Analyze {
-            self.cancel_review();
-        }
-        if self.mode == AppMode::Analyze && self.review_run.is_none() {
-            let current_fen = self.game.current_fen();
-            if current_fen != self.last_analyzed_fen {
-                self.start_analysis();
-            }
-        }
-
-        if self.applied_theme != Some(self.settings.dark_theme) {
-            theme::apply(&ctx, self.settings.dark_theme);
-            self.applied_theme = Some(self.settings.dark_theme);
-        }
-        let palette = Palette::new(self.settings.dark_theme);
+        let palette = Palette::new(self.session.settings.dark_theme);
 
         // Settings, about, and promotion dialog windows
         if self.show_settings {
@@ -1563,19 +1056,21 @@ impl eframe::App for ChessyApp {
             .resizable(false)
             .frame(panel_frame)
             .show_inside(ui, |ui| {
-                if self.mode == AppMode::Setup {
+                if self.session.mode == AppMode::Setup {
                     self.show_setup_panel(ui);
                     return;
                 }
 
                 // Game info
                 let white = self
+                    .session
                     .game
                     .headers
                     .get("White")
                     .map(|s| s.as_str())
                     .unwrap_or("?");
                 let black = self
+                    .session
                     .game
                     .headers
                     .get("Black")
@@ -1583,9 +1078,9 @@ impl eframe::App for ChessyApp {
                     .unwrap_or("?");
                 let text_col = palette.text;
 
-                let clock = self.clock.clone();
-                let start_board = self.game.start_position().board();
-                let board = self.game.current_position().board();
+                let clock = self.session.clock.clone();
+                let start_board = self.session.game.start_position().board();
+                let board = self.session.game.current_position().board();
                 let white_lost = captured_pieces(start_board, board, PieceColor::White);
                 let black_lost = captured_pieces(start_board, board, PieceColor::Black);
                 let balance = material_balance(board);
@@ -1620,7 +1115,7 @@ impl eframe::App for ChessyApp {
                     });
                 }
 
-                if let Some(opening) = OpeningBook::builtin().lookup(&self.game) {
+                if let Some(opening) = OpeningBook::builtin().lookup(&self.session.game) {
                     ui.add_space(4.0);
                     ui.horizontal_wrapped(|ui| {
                         ui.label(
@@ -1642,16 +1137,21 @@ impl eframe::App for ChessyApp {
                 ui.separator();
 
                 // Eval bar + analysis lines
-                if self.mode == AppMode::Analyze && !self.engine_lines.is_empty() {
-                    let pos = self.game.current_position().clone();
-                    show_analysis_panel(ui, &self.engine_lines, &pos, self.settings.dark_theme);
+                if self.session.mode == AppMode::Analyze && !self.session.engine_lines.is_empty() {
+                    let pos = self.session.game.current_position().clone();
+                    show_analysis_panel(
+                        ui,
+                        &self.session.engine_lines,
+                        &pos,
+                        self.session.settings.dark_theme,
+                    );
                 }
 
-                if self.mode == AppMode::Analyze {
+                if self.session.mode == AppMode::Analyze {
                     self.show_review_panel(ui, text_col);
                 }
 
-                if self.mode == AppMode::Play {
+                if self.session.mode == AppMode::Play {
                     self.show_play_controls(ui);
                 }
 
@@ -1660,22 +1160,18 @@ impl eframe::App for ChessyApp {
                 // Navigation buttons
                 ui.horizontal(|ui| {
                     if ui.button("|◀").clicked() {
-                        self.game.go_to_start();
-                        self.interaction.selected = None;
+                        self.session.game.go_to_start();
                     }
                     if ui.button("◀").clicked() {
-                        self.game.go_back();
-                        self.interaction.selected = None;
+                        self.session.game.go_back();
                         self.play_nav_sound();
                     }
                     if ui.button("▶").clicked() {
-                        self.game.go_forward();
-                        self.interaction.selected = None;
+                        self.session.game.go_forward();
                         self.play_nav_sound();
                     }
                     if ui.button("▶|").clicked() {
-                        self.game.go_to_end();
-                        self.interaction.selected = None;
+                        self.session.game.go_to_end();
                         self.play_nav_sound();
                     }
                     if ui.button("⟳").on_hover_text("Flip board").clicked() {
@@ -1688,8 +1184,8 @@ impl eframe::App for ChessyApp {
                 // Move list
                 let available = ui.available_size();
                 ui.allocate_ui(available, |ui| {
-                    let classes = self.current_review().map(Review::classes);
-                    if show_moves_panel(ui, &mut self.game, &palette, classes.as_deref()) {
+                    let classes = self.session.current_review().map(Review::classes);
+                    if show_moves_panel(ui, &mut self.session.game, &palette, classes.as_deref()) {
                         self.play_nav_sound();
                     }
                 });
@@ -1699,7 +1195,7 @@ impl eframe::App for ChessyApp {
             .frame(egui::Frame::new().fill(palette.background))
             .show_inside(ui, |ui| {
                 // Status message (not shown while editing a position)
-                let outcome = match (self.resigned, self.flagged()) {
+                let outcome = match (self.session.resigned, self.session.flagged()) {
                     (Some(PieceColor::White), _) => Some("White resigned · Black wins".to_string()),
                     (Some(PieceColor::Black), _) => Some("Black resigned · White wins".to_string()),
                     (None, Some(PieceColor::White)) => {
@@ -1708,9 +1204,9 @@ impl eframe::App for ChessyApp {
                     (None, Some(PieceColor::Black)) => {
                         Some("Black lost on time · White wins".to_string())
                     }
-                    (None, None) => self.game.outcome_string(),
+                    (None, None) => self.session.game.outcome_string(),
                 };
-                if self.mode != AppMode::Setup
+                if self.session.mode != AppMode::Setup
                     && let Some(outcome) = outcome
                 {
                     ui.horizontal(|ui| {
@@ -1725,7 +1221,7 @@ impl eframe::App for ChessyApp {
 
                 let board_style = self.board_style();
                 let available = ui.available_rect_before_wrap();
-                let bar_space = if self.mode == AppMode::Setup {
+                let bar_space = if self.session.mode == AppMode::Setup {
                     0.0
                 } else {
                     EVAL_BAR_WIDTH + EVAL_BAR_GAP
@@ -1742,10 +1238,10 @@ impl eframe::App for ChessyApp {
                     egui::Vec2::splat(board_size),
                 );
 
-                if self.mode == AppMode::Setup {
+                if self.session.mode == AppMode::Setup {
                     ui.scope_builder(egui::UiBuilder::new().max_rect(board_rect), |ui| {
                         SetupBoardWidget::new(
-                            &mut self.setup_board,
+                            &mut self.session.setup_board,
                             self.flipped,
                             board_style,
                             self.setup_palette,
@@ -1764,27 +1260,31 @@ impl eframe::App for ChessyApp {
                 show_eval_bar(
                     ui,
                     bar_rect,
-                    self.eval_score.as_ref(),
+                    self.session.eval_score.as_ref(),
                     self.flipped,
                     &palette,
                 );
 
-                let is_interactive = match self.mode {
+                let is_interactive = match self.session.mode {
                     AppMode::Analyze => true,
                     AppMode::Play => {
-                        !self.waiting_for_bestmove && !self.play_is_over() && self.game.at_end()
+                        !self.session.waiting_for_bestmove
+                            && !self.session.play_is_over()
+                            && self.session.game.at_end()
                     }
                     AppMode::Setup => unreachable!(),
                 };
 
                 let hint = self
+                    .session
                     .hint
                     .as_ref()
-                    .filter(|(_, _, fen)| *fen == self.game.current_fen())
+                    .filter(|(_, _, fen)| *fen == self.session.game.current_fen())
                     .map(|(from, to, _)| (*from, *to));
 
-                let engine_arrow = (self.mode == AppMode::Analyze && self.settings.engine_arrow)
-                    .then(|| self.engine_lines.first())
+                let engine_arrow = (self.session.mode == AppMode::Analyze
+                    && self.session.settings.engine_arrow)
+                    .then(|| self.session.engine_lines.first())
                     .flatten()
                     .and_then(|line| line.pv.first())
                     .and_then(|uci| uci_squares(uci));
@@ -1792,7 +1292,7 @@ impl eframe::App for ChessyApp {
                 let mut move_sound = None;
                 ui.scope_builder(egui::UiBuilder::new().max_rect(board_rect), |ui| {
                     move_sound = BoardWidget::new(
-                        &mut self.game,
+                        &mut self.session.game,
                         self.flipped,
                         board_style,
                         is_interactive,
@@ -1801,7 +1301,7 @@ impl eframe::App for ChessyApp {
                     )
                     .with_hint(hint)
                     .with_engine_arrow(engine_arrow)
-                    .with_animation(self.settings.animate_moves)
+                    .with_animation(self.session.settings.animate_moves)
                     .show(ui);
                 });
                 if let Some(event) = move_sound {
@@ -1809,12 +1309,17 @@ impl eframe::App for ChessyApp {
                 }
             });
 
-        // Request continuous repaint while engine is running
-        if self.engine_running || self.interaction.drag_from.is_some() {
+        // Something above changed the position: act on it without waiting for input.
+        if self.session.needs_update() {
             ctx.request_repaint();
         }
-        if self.clock.as_ref().is_some_and(|c| c.running().is_some()) {
-            ctx.request_repaint_after(std::time::Duration::from_millis(50));
+        if self
+            .session
+            .clock
+            .as_ref()
+            .is_some_and(|c| c.running().is_some())
+        {
+            ctx.request_repaint_after(Duration::from_millis(50));
         }
     }
 }
@@ -1854,169 +1359,12 @@ fn show_clock(ui: &mut Ui, clock: Option<&Clock>, color: PieceColor, text_col: C
     });
 }
 
-/// The player's last move plus the engine's reply if it has answered; 0 before the player has moved.
-fn takeback_plies(moves: usize, player_to_move: bool) -> usize {
-    let wanted = if player_to_move { 2 } else { 1 };
-    if moves >= wanted { wanted } else { 0 }
-}
-
-/// `player` is the human's colour when playing the engine.
-fn game_end_sound(
-    event: SoundEvent,
-    outcome: Option<Outcome>,
-    player: Option<PieceColor>,
-) -> SoundEvent {
-    match outcome {
-        Some(Outcome::Checkmate { winner }) => match player {
-            Some(color) if color != winner => SoundEvent::Defeat,
-            _ => SoundEvent::Victory,
-        },
-        Some(o) if o.is_draw() => SoundEvent::Draw,
-        _ => event,
-    }
-}
-
-fn infer_castling(board: &Board) -> Bitboard {
-    let mut rights = Bitboard::EMPTY;
-    let has = |sq: Square, color: PieceColor, role: Role| {
-        board.piece_at(sq) == Some(Piece { color, role })
-    };
-
-    if has(Square::E1, PieceColor::White, Role::King) {
-        for corner in [Square::A1, Square::H1] {
-            if has(corner, PieceColor::White, Role::Rook) {
-                rights |= Bitboard::from_square(corner);
-            }
-        }
-    }
-
-    if has(Square::E8, PieceColor::Black, Role::King) {
-        for corner in [Square::A8, Square::H8] {
-            if has(corner, PieceColor::Black, Role::Rook) {
-                rights |= Bitboard::from_square(corner);
-            }
-        }
-    }
-
-    rights
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
     const ELO_MIN: u32 = 800;
     const ELO_MAX: u32 = 3200;
-
-    fn build_setup(board: Board, turn: PieceColor) -> Result<shakmaty::Chess, String> {
-        let mut setup = Setup::empty();
-        setup.castling_rights = infer_castling(&board);
-        setup.board = board;
-        setup.turn = turn;
-        setup
-            .position::<shakmaty::Chess>(CastlingMode::Standard)
-            .map_err(|e| e.to_string())
-    }
-
-    fn place(board: &mut Board, sq: Square, color: PieceColor, role: Role) {
-        board.set_piece_at(sq, Piece { color, role });
-    }
-
-    #[test]
-    fn takeback_removes_own_move_and_engine_reply() {
-        assert_eq!(takeback_plies(2, true), 2);
-        assert_eq!(takeback_plies(7, true), 2);
-        assert_eq!(takeback_plies(1, false), 1);
-        assert_eq!(takeback_plies(6, false), 1);
-    }
-
-    #[test]
-    fn takeback_is_unavailable_before_the_player_has_moved() {
-        assert_eq!(takeback_plies(0, true), 0);
-        assert_eq!(takeback_plies(1, true), 0);
-        assert_eq!(takeback_plies(0, false), 0);
-    }
-
-    #[test]
-    fn game_end_sound_depends_on_who_won() {
-        let white_mates = Some(Outcome::Checkmate {
-            winner: PieceColor::White,
-        });
-        let e = SoundEvent::Checkmate;
-        assert_eq!(
-            game_end_sound(e, white_mates, Some(PieceColor::White)),
-            SoundEvent::Victory
-        );
-        assert_eq!(
-            game_end_sound(e, white_mates, Some(PieceColor::Black)),
-            SoundEvent::Defeat
-        );
-        assert_eq!(game_end_sound(e, white_mates, None), SoundEvent::Victory);
-    }
-
-    #[test]
-    fn game_end_sound_for_draws_and_ordinary_moves() {
-        assert_eq!(
-            game_end_sound(
-                SoundEvent::Capture,
-                Some(Outcome::ThreefoldRepetition),
-                Some(PieceColor::White)
-            ),
-            SoundEvent::Draw
-        );
-        assert_eq!(
-            game_end_sound(SoundEvent::Move, Some(Outcome::FiftyMoveRule), None),
-            SoundEvent::Draw
-        );
-        assert_eq!(
-            game_end_sound(SoundEvent::Capture, None, None),
-            SoundEvent::Capture
-        );
-    }
-
-    #[test]
-    fn infer_castling_only_when_king_and_rooks_home() {
-        // Standard starting board grants all four rights.
-        assert_eq!(infer_castling(&Board::new()), Bitboard::CORNERS);
-
-        // King home but only one rook present -> only that corner.
-        let mut board = Board::empty();
-        place(&mut board, Square::E1, PieceColor::White, Role::King);
-        place(&mut board, Square::H1, PieceColor::White, Role::Rook);
-        assert_eq!(infer_castling(&board), Bitboard::from_square(Square::H1));
-
-        // King off its home square -> no rights even with rooks in corners.
-        let mut board = Board::empty();
-        place(&mut board, Square::G1, PieceColor::White, Role::King);
-        place(&mut board, Square::A1, PieceColor::White, Role::Rook);
-        place(&mut board, Square::H1, PieceColor::White, Role::Rook);
-        assert_eq!(infer_castling(&board), Bitboard::EMPTY);
-    }
-
-    #[test]
-    fn build_setup_accepts_legal_position() {
-        let mut board = Board::empty();
-        place(&mut board, Square::E1, PieceColor::White, Role::King);
-        place(&mut board, Square::E8, PieceColor::Black, Role::King);
-        place(&mut board, Square::D1, PieceColor::White, Role::Queen);
-        assert!(build_setup(board, PieceColor::White).is_ok());
-    }
-
-    #[test]
-    fn build_setup_rejects_missing_king() {
-        let mut board = Board::empty();
-        place(&mut board, Square::E8, PieceColor::Black, Role::King);
-        assert!(build_setup(board, PieceColor::White).is_err());
-    }
-
-    #[test]
-    fn build_setup_rejects_pawn_on_back_rank() {
-        let mut board = Board::empty();
-        place(&mut board, Square::E1, PieceColor::White, Role::King);
-        place(&mut board, Square::E8, PieceColor::Black, Role::King);
-        place(&mut board, Square::A8, PieceColor::White, Role::Pawn);
-        assert!(build_setup(board, PieceColor::White).is_err());
-    }
 
     #[test]
     fn skill_presets_all_within_slider_range() {
