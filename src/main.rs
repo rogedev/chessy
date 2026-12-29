@@ -3,6 +3,8 @@ mod audio;
 mod chess;
 mod engine;
 mod paths;
+mod session;
+mod settings;
 mod ui;
 
 use app::ChessyApp;

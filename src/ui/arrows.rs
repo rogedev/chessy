@@ -89,12 +89,6 @@ fn toggle_item<K: PartialEq>(items: &mut Vec<(K, MarkColor)>, key: K, color: Mar
     }
 }
 
-pub fn uci_squares(uci: &str) -> Option<(Square, Square)> {
-    let from = uci.get(0..2)?.parse().ok()?;
-    let to = uci.get(2..4)?.parse().ok()?;
-    (from != to).then_some((from, to))
-}
-
 #[derive(Debug, PartialEq)]
 pub struct ArrowShape {
     /// Rectangles that never overlap, so a translucent colour stays even.
@@ -183,22 +177,6 @@ pub fn draw_square_mark(painter: &Painter, rect: Rect, color: MarkColor) {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn uci_squares_parses_plain_and_promotion_moves() {
-        assert_eq!(uci_squares("e2e4"), Some((Square::E2, Square::E4)));
-        assert_eq!(uci_squares("e7e8q"), Some((Square::E7, Square::E8)));
-        assert_eq!(uci_squares("e1g1"), Some((Square::E1, Square::G1)));
-    }
-
-    #[test]
-    fn uci_squares_rejects_garbage() {
-        assert_eq!(uci_squares(""), None);
-        assert_eq!(uci_squares("e2"), None);
-        assert_eq!(uci_squares("z9e4"), None);
-        assert_eq!(uci_squares("0000"), None);
-        assert_eq!(uci_squares("e2e2"), None);
-    }
 
     #[test]
     fn toggle_adds_removes_and_recolours() {
