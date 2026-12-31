@@ -17,7 +17,8 @@ jobs:
       matrix:
         include:
           - target: x86_64-unknown-linux-gnu
-            os: ubuntu-latest
+            # The binary only runs on systems at least as new as the one it is built on.
+            os: ubuntu-22.04
             archive: tar.gz
             platform_label: linux-x86_64
 
@@ -53,9 +54,9 @@ jobs:
             ~/.cargo/registry/cache/
             ~/.cargo/git/db/
             target/
-          key: ${{ runner.os }}-${{ matrix.target }}-cargo-${{ hashFiles('**/Cargo.lock') }}
+          key: ${{ matrix.os }}-${{ matrix.target }}-cargo-${{ hashFiles('**/Cargo.lock') }}
           restore-keys: |
-            ${{ runner.os }}-${{ matrix.target }}-cargo-
+            ${{ matrix.os }}-${{ matrix.target }}-cargo-
 
       - name: Install Linux dependencies
         if: matrix.target == 'x86_64-unknown-linux-gnu'
@@ -117,6 +118,22 @@ jobs:
           cp README.txt "${ARCHIVE_NAME}/"
           tar czf "${ARCHIVE_NAME}.tar.gz" "${ARCHIVE_NAME}/"
           echo "ASSET=${ARCHIVE_NAME}.tar.gz" >> "$GITHUB_ENV"
+
+      - name: Check that the packaged app starts (Linux)
+        if: matrix.archive == 'tar.gz'
+        shell: bash
+        run: |
+          sudo apt-get install -y xvfb libegl1 libgl1-mesa-dri libxkbcommon-x11-0
+          mkdir start-check
+          tar xzf "$ASSET" -C start-check --strip-components=1
+          cd start-check
+          # Still running after 10 seconds (exit code 124) means it started.
+          code=0
+          LIBGL_ALWAYS_SOFTWARE=1 xvfb-run -a timeout 10 ./chessy || code=$?
+          if [ "$code" -ne 124 ]; then
+            echo "::error::chessy exited early with code $code"
+            exit 1
+          fi
 
       - name: Package (Windows)
         if: matrix.archive == 'zip'
